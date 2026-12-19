@@ -329,17 +329,6 @@ def compile_cpp(src, dst, extra=()):
         i += 1
     cmd += ['-Oz', '-fno-asynchronous-unwind-tables', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-
-    # Prefer Homebrew LLVM for the board objects: Apple clang emits larger text
-    # here and the native kernel has a tight __TEXT_EXEC budget. LLVM matches
-    # the porter toolchain's codegen.
-    try:
-        _llvm_clang = llvm / 'clang'
-        if _llvm_clang.exists() and cmd and str(cmd[0]) != str(_llvm_clang):
-            # keep recipe flags/target but switch the compiler binary
-            cmd[0] = str(_llvm_clang)
-    except Exception:
-        pass
     run(cmd, cwd=r['directory'])
 
 
@@ -361,17 +350,6 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Oz', '-fno-asynchronous-unwind-tables', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng'), *extra]
-
-    # Prefer Homebrew LLVM for the board objects: Apple clang emits larger text
-    # here and the native kernel has a tight __TEXT_EXEC budget. LLVM matches
-    # the porter toolchain's codegen.
-    try:
-        _llvm_clang = llvm / 'clang'
-        if _llvm_clang.exists() and cmd and str(cmd[0]) != str(_llvm_clang):
-            # keep recipe flags/target but switch the compiler binary
-            cmd[0] = str(_llvm_clang)
-    except Exception:
-        pass
     run(cmd, cwd=rc['directory'])
 
 
