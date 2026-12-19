@@ -1,1 +1,0 @@
-/root/work/UniXNU-sheng/package/AdrenoCompilerProbe.c
