@@ -34,3 +34,12 @@ DV(sheng_fw_adsp_blob,const void *); DV(sheng_fw_adsp_blob_size,unsigned long lo
 DV(sheng_fw_adsp_dtb_blob,const void *); DV(sheng_fw_adsp_dtb_blob_size,unsigned long long);
 /* bootstrap-link hook: verified block manifest (provider archive built later) */
 __attribute__((weak)) int native_verified_block_manifest_sha384(unsigned int dev, const char *uuid, unsigned char *digest){(void)dev;(void)uuid;(void)digest;return 0;}
+
+/* bootstrap-link stubs for boot-progress / display / storage / crypto hooks */
+FVP(boot_log_rounds); FVP(boot_log_startup_stage);
+F0(corecrypto_kext_start);
+F0(native_legacy_display_late_probe); F0(native_legacy_display_probe);
+F0(native_ram_block_gpu_addon); F0(native_ram_block_volume_seed);
+F0(native_source_storage_start);
+F0(native_verified_block_root_authorized); F0(native_verified_block_volume_device);
+FVP(sheng_boot_watchdog_policy);
