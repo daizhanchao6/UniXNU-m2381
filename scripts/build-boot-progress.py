@@ -30,7 +30,7 @@ while i < len(args):
     elif not arg.startswith(('-W', '-DXNU_BOOT_PROGRESS=')):
         command.append(arg)
     i += 1
-command += ['-DXNU_BOOT_PROGRESS=1', '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror',
+command += ['-DXNU_BOOT_PROGRESS=1', '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'),
             '-I', str(ROOT / 'uefi-sheng/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib')]
 subprocess.run(command, cwd=record['directory'], check=True, timeout=90)
@@ -57,7 +57,7 @@ while j < len(policy_args):
     elif not arg.startswith('-W'):
         policy_command.append(arg)
     j += 1
-policy_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror']
+policy_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option']
 subprocess.run(policy_command, cwd=policy_record['directory'], check=True, timeout=90)
 # The diagnostic file export (BootLog.c's sheng-diag-export) reads files through the VFS: the same BSD-side flags.
 diag_source = ROOT / 'kits/sheng/BootDiagExport.c'
@@ -107,7 +107,7 @@ archive.unlink(missing_ok=True)
 # storage.py iOS>=27 branch pulls them), so those two members must stay out of
 # this archive exactly like log_obj, or the kernel link reports duplicate
 # sheng_boot_watchdog_policy / boot_diag_* symbols.
-source_storage = os.environ.get('XNU_SOURCE_STORAGE') == '1'
+source_storage = os.environ.get('XNU_SOURCE_STORAGE', '1') == '1'  # PORTER_BP_MIN
 members = [str(obj), str(fault_obj), str(fw_obj), str(blob_obj)]
 if not source_storage:
     members += [str(policy_obj), str(diag_obj)]

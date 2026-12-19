@@ -119,7 +119,7 @@ while index < len(arguments):
         command.append(value)
     index += 1
 
-command.extend(['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-const-variable',
+command.extend(['-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter', '-Wno-unused-const-variable',
                 '-I', str(ROOT / 'kits/VerifiedRoot/include'),
                 '-I', str(ROOT / 'drivers/VirtioMmioBlock')])
 

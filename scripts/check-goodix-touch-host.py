@@ -11,7 +11,7 @@ CC = shutil.which('clang') or shutil.which('clang-24') or shutil.which('cc') or 
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'goodix-host'
-    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-O1', '-g', '-fsanitize=address,undefined',
                     str(ROOT / 'package/tests/goodix_host.c'), str(ROOT / 'package/GoodixBerlin.c'), '-o', str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
 print(out)

@@ -1,0 +1,1 @@
+/var/tmp/sm8550-common/kits/Sm8550Platform/dpu/Sm8550Dpu9Color.h

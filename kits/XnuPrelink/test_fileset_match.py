@@ -1,6 +1,5 @@
 """Require table identity and the full PAC layout before matching virtual methods."""
 from types import SimpleNamespace
-import struct
 import unittest
 
 from fileset_match import Matcher
@@ -70,76 +69,6 @@ class FunctionMatchingTests(unittest.TestCase):
         matcher.bind(1, 10, 'vtable')
         self.assertEqual(matcher.anchor_shapes(), 0)
         self.assertNotIn(2, matcher.pairs)
-
-    def test_a_body_differing_only_by_its_bti_prefix_still_pairs(self):
-        donor = {'digest': 'with-bti', 'length': 5, 'bti_digest': 'body', 'bti_length': 4}
-        native = {'digest': 'body', 'length': 4, 'bti_digest': 'body', 'bti_length': 4}
-        matcher = Matcher(self.make_side({1: donor}), self.make_side({10: native}))
-        self.assertEqual(matcher.anchor_shapes(), 0)
-        self.assertEqual(matcher.anchor_bti_shapes(), 1)
-        self.assertEqual(matcher.pairs, {1: 10})
-        self.assertEqual(matcher.how, {1: 'bti-shape'})
-
-    def test_a_shared_bti_shape_chooses_nothing(self):
-        donor = {'digest': 'with-bti', 'length': 5, 'bti_digest': 'body', 'bti_length': 4}
-        native = {'digest': 'body', 'length': 4, 'bti_digest': 'body', 'bti_length': 4}
-        matcher = Matcher(self.make_side({1: donor, 2: donor}),
-                          self.make_side({10: native, 20: native}))
-        self.assertEqual(matcher.anchor_bti_shapes(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_a_bti_and_check_differing_body_still_pairs(self):
-        donor = self.make_side({})
-        donor.bti_checked_functions = {1: {'digest': 'bc', 'length': 4}}
-        native = self.make_side({})
-        native.bti_checked_functions = {10: {'digest': 'bc', 'length': 4}}
-        matcher = Matcher(donor, native)
-        self.assertEqual(matcher.anchor_bti_checked_shapes(), 1)
-        self.assertEqual(matcher.how, {1: 'bti-checked-shape'})
-
-    def test_a_shared_bti_checked_shape_chooses_nothing(self):
-        donor = self.make_side({})
-        donor.bti_checked_functions = {1: {'digest': 'bc', 'length': 4}, 2: {'digest': 'bc', 'length': 4}}
-        native = self.make_side({})
-        native.bti_checked_functions = {10: {'digest': 'bc', 'length': 4}}
-        matcher = Matcher(donor, native)
-        self.assertEqual(matcher.anchor_bti_checked_shapes(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_alias_thunk_follows_its_target_and_chains(self):
-        import struct
-        from fileset_match import BTI
-        branch = lambda frm, to: 0x14000000 | (((to - frm) // 4) & 0x3ffffff)
-        thunk = {0x1000: {'end': 0x1008}}
-        chain = {0x3000: {'end': 0x3008}}
-        real = {0x2000: {'end': 0x2100}}
-        reads = {0x1000: struct.pack('<2I', 0xd503245f, branch(0x1004, 0x3000)),
-                 0x3000: struct.pack('<2I', 0xd503245f, branch(0x3004, 0x2000))}
-        donor = self.make_side({**thunk, **chain, **real})
-        donor.image = SimpleNamespace(read=lambda a, l: reads[a])
-        native = self.make_side({})
-        matcher = Matcher(donor, native)
-        matcher.bind(0x2000, 0xa000, 'shape')
-        self.assertEqual(matcher.alias_thunks(), 2)
-        self.assertEqual(matcher.pairs, {0x2000: 0xa000, 0x3000: 0xa000, 0x1000: 0xa000})
-        self.assertEqual(matcher.how[0x1000], 'alias-thunk')
-
-    def test_alias_thunk_without_a_paired_target_binds_nothing(self):
-        import struct
-        branch = lambda frm, to: 0x14000000 | (((to - frm) // 4) & 0x3ffffff)
-        donor = self.make_side({0x1000: {'end': 0x1008}, 0x2000: {'end': 0x2100}})
-        donor.image = SimpleNamespace(read=lambda a, l: struct.pack('<2I', 0xd503245f, branch(0x1004, 0x2000)))
-        matcher = Matcher(donor, self.make_side({}))
-        self.assertEqual(matcher.alias_thunks(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_without_bti_drops_the_entry_hint_and_the_padding(self):
-        from fileset_match import without_bti
-        from kc_image import scan
-        body = bytes.fromhex('5f2403d5c0035fd61f2003d5')    # bti c; ret; nop
-        shape, length = without_bti(body, 0x1000, scan(body, 0x1000)[2])
-        self.assertEqual(length, 1)
-        self.assertEqual(shape, [0xd65f03c0])
 
     def test_cold_string_anchors_parent_and_cannot_bind_nonmatching_body(self):
         a = self.make_side({1: {'digest': 'body', 'length': 50}})
@@ -235,82 +164,3 @@ class MetaclassIdentityTests(unittest.TestCase):
         self.assertEqual(matcher.pairs[0x9000],0xa000)
         self.assertNotIn(0xb000,matcher.reverse)
         self.assertEqual(matcher.conflicts[-1]['kind'],'vtable-correction')
-
-
-class VtableSlotForwarderTests(unittest.TestCase):
-    """A pure forwarding shell pairs by the slot discriminators it dispatches through."""
-    VPTR = 0xcda1
-
-    @staticmethod
-    def movk(register, immediate):
-        return 0xF2800000 | (3 << 21) | (immediate << 5) | register  # movk x?, #imm, lsl #48
-
-    @classmethod
-    def side(cls, functions):
-        """functions: {start: (words, extra-function-fields)}"""
-        bodies, fns = {}, {}
-        for start, (words, extra) in functions.items():
-            bodies[start] = b''.join(struct.pack('<I', word) for word in words)
-            fns[start] = {'end': start + 4 * len(words), 'refs': [], 'calls': [],
-                          'length': len(words), 'digest': '', **extra}
-        return SimpleNamespace(functions=fns, symbol_names={},
-                               image=SimpleNamespace(read=lambda address, length: bodies[address]))
-
-    @classmethod
-    def shell(cls, slot, *, tail=0xd71f0a11, checked=False, length_pad=0):
-        body = [0xd503245f,                                    # bti c
-                0xf9400042,                                    # ldr x2, [x2]
-                0xf9400010,                                    # ldr x16, [x0]
-                0xaa0003f1,                                    # mov x17, x0
-                cls.movk(17, cls.VPTR),
-                0xdac11a30]                                    # autda x16, x17
-        if checked:
-            body += [0xaa1003f1, 0xdac143f1, 0xeb11021f,       # mov/xpacd/cmp check
-                     0x54000040, 0xd4388e40]                   # b.eq +8, brk
-        body += [0xd2820011, 0x8b110210, 0xf9400200,           # slot #0x100 dispatch prep
-                 0xaa1003e3, 0xaa0803f0,
-                 cls.movk(17 if tail & 1 else 16, slot),
-                 tail]                                         # braa/blraa
-        return body + [0xd503201f] * length_pad                # padding
-
-    def test_shell_pairs_with_check_block_counterpart(self):
-        donor = self.shell(0xc323)
-        native = self.shell(0xc323, tail=0xd73f0890, checked=True, length_pad=2)
-        matcher = Matcher(self.side({0x9000: (donor, {})}),
-                          self.side({0xa000: (native, {})}))
-        self.assertEqual(matcher.pair_family_by_vtable_slot(), 1)
-        self.assertEqual(matcher.pairs, {0x9000: 0xa000})
-        self.assertEqual(matcher.how[0x9000], 'vtable-slot')
-
-    def test_a_calling_candidate_does_not_pair(self):
-        donor = self.shell(0xc323)
-        native = self.shell(0xc323, tail=0xd73f0890, checked=True)
-        matcher = Matcher(self.side({0x9000: (donor, {})}),
-                          self.side({0xa000: (native, {'calls': [(0x10, 0xb000)]})}))
-        self.assertEqual(matcher.pair_family_by_vtable_slot(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_a_size_divergent_candidate_does_not_pair(self):
-        donor = self.shell(0xc323)
-        native = self.shell(0xc323, tail=0xd73f0890, checked=True, length_pad=17)
-        matcher = Matcher(self.side({0x9000: (donor, {})}),
-                          self.side({0xa000: (native, {})}))
-        self.assertEqual(matcher.pair_family_by_vtable_slot(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_one_native_claimed_by_two_originals_stays_unclaimed(self):
-        donor = self.shell(0xc323)
-        native = self.shell(0xc323, tail=0xd73f0890, checked=True)
-        matcher = Matcher(self.side({0x9000: (donor, {}), 0x9100: (donor, {})}),
-                          self.side({0xa000: (native, {})}))
-        self.assertEqual(matcher.pair_family_by_vtable_slot(), 0)
-        self.assertFalse(matcher.pairs)
-
-    def test_an_unrelated_slot_or_a_non_dispatch_body_binds_nothing(self):
-        donor = self.shell(0xc323)
-        native = self.shell(0x7e26, tail=0xd73f0890, checked=True)
-        plain = [0xd503245f, 0xf9400042, 0xd65f03c0]           # no dispatch at all
-        matcher = Matcher(self.side({0x9000: (donor, {}), 0x9100: (plain, {})}),
-                          self.side({0xa000: (native, {}), 0xa100: (plain, {})}))
-        self.assertEqual(matcher.pair_family_by_vtable_slot(), 0)
-        self.assertFalse(matcher.pairs)

@@ -1,0 +1,1 @@
+/var/tmp/sm8550-common/kits/Sm8550Platform/dpu/test_sm8550_dpu9.cpp

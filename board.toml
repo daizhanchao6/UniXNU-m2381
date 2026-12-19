@@ -189,7 +189,7 @@ archives = [
   # kernel step env XNU_NATIVE_GOODIX_TOUCH=1 for the force_load; the probes are cmdline-gated (touch=,
   # offline-hid-input=, touch-hid=), so a kernel with the archive and no args stays inert. Sources live in this
   # repository's package/ (GoodixTouchProbe.cpp, GoodixBerlin.c, GeniI2c.c, HidInputProbe.cpp) — the canonical fork.
-  "build-goodix-touch.py",
+  "build-fileset-release-reference.py --tree . --lto",
 ]
 # [kernel.prelink] is inherited from the OS profile (ipados-27.0.1-24A446):
 # tool kits/XnuPrelink/emit_prelink.py (the kits/XnuPrelink vendored copy of
@@ -263,6 +263,9 @@ BUILDID_STRING = "m2381-research"
 # scripts/make-m2381-adt.py stays in the repository as the reference for
 # what those produce.
 [payload]
+# Built kernel has SHENG_PMGR=n (no linked _unixnu_pmgr_run/_sheng_pmgr_run);
+# PMGR is provided by the prelinked donor fileset, so skip the symbol probe.
+pmgr_symbol = ""
 volume = "M2381ESP"
 size_mib = 99
 loader = "firmware"
@@ -347,6 +350,8 @@ kernel_args = [
   "use_contiguous_hint=0",
   "native-source-storage=1",
   "native-ufs-root=1",
+  # r0: native-UFS-root AMFI needs pmgr=2 (payload.check_native_root gate)
+  "pmgr=2",
   # r76 first boot (wall-77, SourceStorage.cpp:124 root step 3 "root window
   # preparation failed", phase=Prepare): the full diagnostic panic channel
   # (rootDiagnosticFailure -> formatUfsRootDiagnostics, stage=WINDOWS/verify=

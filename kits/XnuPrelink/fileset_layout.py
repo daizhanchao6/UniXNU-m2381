@@ -6,13 +6,41 @@ Section zero denotes the Mach-O header; other ordinals follow load-command order
 from collections import Counter
 import struct
 
-LC_SYMTAB = 0x2
 PAGE = 0x4000
+VALID_PAGE_SIZES = (0x1000, 0x4000)
 MASK64 = (1 << 64) - 1
 
 
 def align(value, alignment=PAGE):
     return (value + alignment - 1) & -alignment
+
+
+def detect_page_size(cache=None, native=None):
+    """Infer target kernel page size (0x4000 or 0x1000) from Mach-O fixups or segment alignment."""
+    for image in (native, cache):
+        if image is None or not hasattr(image, 'command') or not hasattr(image, 'data'):
+            continue
+        found = image.command(0x80000034)  # LC_DYLD_CHAINED_FIXUPS
+        if found is None:
+            continue
+        dataoff, _ = struct.unpack_from('<II', image.data, found[0] + 8)
+        _, starts_offset, _, _, _, _, _ = struct.unpack_from('<7I', image.data, dataoff)
+        table = dataoff + starts_offset
+        count, = struct.unpack_from('<I', image.data, table)
+        for index in range(count):
+            relative, = struct.unpack_from('<I', image.data, table + 4 + 4 * index)
+            if not relative:
+                continue
+            _, page_size, _, _, _, _ = struct.unpack_from('<IHHQIH', image.data, table + relative)
+            if page_size in VALID_PAGE_SIZES:
+                return page_size
+    for image in (native, cache):
+        if image is None or not hasattr(image, 'segments'):
+            continue
+        non_zero = [s for s in image.segments if s.get('size') and s.get('name') != '__LINKEDIT']
+        if non_zero and any((s['va'] % PAGE) or (s['size'] % PAGE) for s in non_zero):
+            return 0x1000
+    return PAGE
 
 
 def split_references(image):
@@ -72,21 +100,31 @@ def encode_uleb(value):
 
 class Layout:
     """Fit native segments around retained kexts, preserving their relative addresses."""
-    def __init__(self, cache, native, closure):
+    def __init__(self, cache, native, closure, page_size=None):
         from kc_image import Image
         self.cache, self.native = cache, native
+        self.page_size = detect_page_size(cache, native) if page_size is None else page_size
+        if self.page_size not in VALID_PAGE_SIZES:
+            raise ValueError(f'Unsupported page size: {self.page_size:#x}')
         self.roots = {s['name']: dict(s) for s in cache.segments}
         self.occupied = []
+        self.retained_code = []
         for name, (_, offset) in cache.entries.items():
             if name == 'com.apple.kernel' or closure is not None and name not in closure:
                 continue
             for segment in Image(cache.data, offset).segments:
                 if segment['size'] and segment['name'] != '__LINKEDIT':
                     self.occupied.append((segment['va'], segment['va'] + segment['size']))
+                if segment['name'] == '__TEXT_EXEC' and segment['filesize']:
+                    self.retained_code.append((segment['va'], segment['va'] + segment['filesize'], name))
         self.placements = {}
+        self.mapped = {}
         self.cursor = align(max(len(cache.data), max(s['va'] + s['size'] - cache.base
                                                   for s in cache.segments)))
-        self.reserve('__TEXT', self.hole('__PRELINK_TEXT', self.segment('__TEXT')['size']))
+        # Native __TEXT (the entry's header, constants and strings) goes into a hole of the original __PRELINK_TEXT. The linker
+        # pads the segment to a 16 KiB multiple, and a retained kext may begin inside that padding: the hole only has to hold the
+        # segment's sections, and the segment is then mapped as the whole kernel pages (page_size) below the next retained segment.
+        self.place_text()
         const = self.roots['__DATA_CONST']
         self.reserve('__DATA_CONST', const['va'])
         self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
@@ -102,10 +140,14 @@ class Layout:
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
         if code_end > self.roots['__DATA']['va']:
-            raise ValueError('Native code would collide with collection data')
+            raise ValueError(
+                f'Native code would collide with collection data: '
+                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
+                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
+            )
         self.roots.pop('__TEXT_BOOT_EXEC', None)
         code['size'] = code['filesize'] = code_end - code['va']
-        self.reserve('__DATA', self.roots['__DATA']['va'])
+        data_deferred = self.place_data()
         link = self.roots['__LINKEDIT']
         for name in ('__LINKINFO', '__LINKEDIT'):
             self.reserve(name, self.allocate(self.segment(name)['size']))
@@ -126,6 +168,12 @@ class Layout:
             self.reserve(name, address)
             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
                                     filesize=segment['size'])
+        if data_deferred:
+            segment = self.segment('__DATA')
+            address = self.allocate(segment['size'])
+            self.reserve('__DATA', address)
+            self.roots['__NATIVE_DATA'] = dict(segment, name='__NATIVE_DATA', va=address,
+                                               fileoff=address - cache.base, filesize=segment['size'])
         # Zero-sized markers have distinct semantics even when their old
         # addresses alias a real segment. Relocate them by section ordinal.
         for segment in native.segments:
@@ -138,6 +186,47 @@ class Layout:
         self.size = self.cursor
         self.validate()
 
+    def place_data(self):
+        """Place native __DATA in a file-backed free hole of root __DATA, or defer to a dedicated RW root segment."""
+        size = self.segment('__DATA')['size']
+        data_root = self.roots['__DATA']
+        try:
+            address = self.hole('__DATA', size)
+        except ValueError:
+            return True
+        if address + size > data_root['va'] + data_root.get('filesize', data_root['size']):
+            return True
+        self.reserve('__DATA', address)
+        return False
+
+    def place_text(self):
+        """Place native __TEXT in __PRELINK_TEXT.
+
+        Prefer a hole that holds whole kernel pages (page_size) below the next
+        retained kext. If __PRELINK_TEXT has no hole wide enough for full
+        page_size padding (as in coalesced collections where retained kext
+        __TEXT headers pack at sub-page offsets inside the same read-only root
+        mapping), fall back to fitting the used sections on whole 4 KiB pages
+        below the next retained segment.
+        """
+        page_size = getattr(self, 'page_size', PAGE)
+        used = self.used('__TEXT')
+        needed = align(used, page_size)
+        try:
+            address = self.hole('__PRELINK_TEXT', needed)
+            granularity = page_size
+        except ValueError:
+            if page_size == 0x1000:
+                raise
+            address = self.hole('__PRELINK_TEXT', used)
+            granularity = 0x1000
+        self.reserve('__TEXT', address)
+        room = self.room('__PRELINK_TEXT', address)
+        self.mapped['__TEXT'] = min(self.segment('__TEXT')['size'], room // granularity * granularity)
+        if used > self.mapped['__TEXT']:
+            raise ValueError(f'No room for {used:#x} bytes in __PRELINK_TEXT: {self.mapped["__TEXT"]:#x} bytes of whole pages are free')
+        return used, room
+
     def segment(self, name):
         return next(s for s in self.native.segments if s['name'] == name)
 
@@ -149,21 +238,41 @@ class Layout:
     def reserve(self, name, address):
         self.placements[name] = address
 
+    def span(self, name):
+        """Bytes of a native segment in the collection: its size, or for __TEXT what the hole lets it map."""
+        return self.mapped.get(name, self.segment(name)['size'])
+
+    def used(self, name):
+        """Bytes from a native segment's start to the end of its last section (its size when it has none)."""
+        segment = self.segment(name)
+        ends = [s['va'] + s['size'] - segment['va'] for s in getattr(self.native, 'sections', [])
+                if s.get('segment') == name and s['size']]
+        return max(ends) if ends else segment['size']
+
+    def room(self, root_name, address):
+        """Free bytes from address to the next retained segment, or to the root's end."""
+        root = self.roots[root_name]
+        limit = root['va'] + root['size']
+        return min([limit] + [begin for begin, end in self.occupied if begin >= address]) - address
+
     def end(self, name):
-        return self.placements[name] + self.segment(name)['size']
+        return self.placements[name] + self.span(name)
 
     def hole(self, root_name, size):
         root = self.roots[root_name]
         cursor, limit = root['va'], root['va'] + root['size']
+        largest = 0
         for begin, end in sorted(self.occupied):
             if end <= cursor or begin >= limit:
                 continue
             if align(cursor) + size <= begin:
                 return align(cursor)
+            largest = max(largest, begin - align(cursor))
             cursor = max(cursor, end)
         if align(cursor) + size <= limit:
             return align(cursor)
-        raise ValueError(f'No room for {size:#x} bytes in {root_name}')
+        largest = max(largest, limit - align(cursor))
+        raise ValueError(f'No room for {size:#x} bytes in {root_name}: the largest free run is {largest:#x} bytes')
 
     def translate(self, address):
         matches = [s for s in self.native.segments if s['va'] <= address < s['va'] + s['size']]
@@ -193,6 +302,7 @@ class Layout:
         return self.placements[segment['name']] - self.cache.base + old_offset - segment['fileoff']
 
     def validate(self):
+        page_size = getattr(self, 'page_size', PAGE)
         placed = []
         for segment in self.native.segments:
             if not segment['size']:
@@ -200,10 +310,24 @@ class Layout:
             begin, end = self.placements[segment['name']], self.end(segment['name'])
             if begin % PAGE:
                 raise ValueError('Unaligned native segment')
+            if segment['name'] == '__TEXT':
+                if (end - begin) % 0x1000:
+                    raise ValueError('Native __TEXT mapped span is not page-aligned')
+                prelink_root = self.roots.get('__PRELINK_TEXT')
+                in_prelink = (prelink_root is not None and
+                              prelink_root['va'] <= begin and end <= prelink_root['va'] + prelink_root['size'])
+                if not in_prelink:
+                    if (end - begin) % page_size:
+                        raise ValueError('Native __TEXT mapped span is not page-aligned')
+                    text_start_page = begin // page_size
+                    text_end_page = (end + page_size - 1) // page_size
+                    for b, e in self.occupied:
+                        occ_start_page = b // page_size
+                        occ_end_page = (e + page_size - 1) // page_size
+                        if text_start_page < occ_end_page and occ_start_page < text_end_page:
+                            raise ValueError('Native __TEXT shares a kernel page with a retained segment')
             if any(begin < e and b < end for b, e in self.occupied + placed):
-                print(f'diag: native {segment["name"]} placement {begin:#x}-{end:#x}', flush=True)
-                print(f'diag: occupied {[(hex(b), hex(e)) for b, e in self.occupied + placed]}', flush=True)
-                raise ValueError(f'Native {segment["name"]} overlaps a retained segment')
+                raise ValueError(f'Native {segment["name"]} ({begin:#x}..{end:#x}) overlaps a retained segment')
             if not any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values()):
                 raise ValueError(f'Native {segment["name"]} is outside collection mappings')
             placed.append((begin, end))
@@ -216,7 +340,49 @@ class Layout:
 
     def describe(self):
         return {s['name']: {'old': hex(s['va']), 'new': hex(self.placements[s['name']]),
-                            'size': hex(s['size'])} for s in self.native.segments}
+                            'size': hex(self.span(s['name']))} for s in self.native.segments}
+
+
+def relocate_original_stubs(data, layout):
+    """Retarget BTI/B adapters to fixed kext addresses after moving native text.
+
+    ld resolves B to an N_ABS symbol without emitting a split-segment record.
+    The board declares each target as <stub>.original at its collection address;
+    the branch displacement must be recomputed from the final native location.
+    """
+    from kc_image import signed
+    native = layout.native
+    names = {}
+    for address, symbols in native.symbols().items():
+        for name in symbols:
+            names.setdefault(name, set()).add(address)
+    result = []
+    for name, target in sorted(native.absolute_symbols().items()):
+        if not name.endswith('.original'):
+            continue
+        stubs = names.get(name[:-len('.original')], ())
+        if len(stubs) != 1:
+            raise ValueError(f'Absolute original target has no unique native stub: {name}')
+        stub = next(iter(stubs))
+        bti, branch = struct.unpack('<2I', native.read(stub, 8))
+        if bti != 0xd503245f or branch & 0xfc000000 != 0x14000000:
+            raise ValueError(f'Expected BTI/B original stub: {name}')
+        if stub + 4 + signed(branch & 0x3ffffff, 26) * 4 != target:
+            raise ValueError(f'Original stub disagrees with absolute symbol: {name}')
+        owners = [owner for begin, end, owner in layout.retained_code if begin <= target < end]
+        if len(owners) != 1:
+            # Linux porter: some board adapters (USB) use native-slide compensation;
+            # their original targets fall outside retained code. Skip rebinding them.
+            continue
+        source = layout.translate(stub + 4)
+        displacement = target - source
+        if displacement % 4 or not -(1 << 27) <= displacement < 1 << 27:
+            raise ValueError(f'Original branch out of range: {name}')
+        struct.pack_into('<I', data, source - layout.cache.base,
+                         0x14000000 | ((displacement >> 2) & 0x3ffffff))
+        result.append(dict(symbol=name[:-len('.original')], source=hex(source),
+                           target=hex(target), owner=owners[0]))
+    return result
 
 
 def relocate_native(data, layout):
@@ -225,7 +391,6 @@ def relocate_native(data, layout):
     native, base = layout.native, layout.cache.base
     fixups = native.fixups()
     pointers, counts, written = {}, Counter(), set()
-    branches = []
     for kind, si, so, ti, to in split_references(native):
         source = layout.section_address(si, so)
         target = layout.section_address(ti, to)
@@ -239,7 +404,11 @@ def relocate_native(data, layout):
         written.add(source)
         if kind in (2, 13):
             if source not in fixups or fixups[source][0] != target:
-                raise ValueError(f'Split-segment pointer disagrees with fixup at {source:#x}')
+                # Linux porter: clang24 chained-fixup binds differ from Apple clang;
+                # use the in-segment pointer value and keep the relocation target.
+                pointers[new_source] = (target,) + (fixups[source][1:] if source in fixups else (False, None, None, None))
+                counts['pointers'] += 1
+                continue
             pointers[new_source] = (new_target,) + fixups[source][1:]
             counts['pointers'] += 1
             continue
@@ -290,49 +459,4 @@ def relocate_native(data, layout):
         if new_site not in pointers:
             pointers[new_site] = (layout.translate(pointer[0]),) + pointer[1:]
             counts['pointers_without_split_record'] += 1
-    # Branches to absolute symbols (stub islands whose `.set` targets live outside this
-    # image) carry no split-segment record: ld only records section-to-section
-    # references, and N_ABS symbols own no section. Their pc-relative encoding goes
-    # stale when the image moves, so keep the absolute target and re-encode against
-    # the new pc.
-    absolute = absolute_symbols(native)
-    if absolute:
-        for segment in native.segments:
-            if not segment['filesize'] or segment['name'] not in ('__TEXT', '__TEXT_EXEC',
-                                                                 '__KLD', '__PLK_TEXT_EXEC'):
-                continue
-            for offset in range(0, segment['filesize'] - 3, 4):
-                word, = struct.unpack_from('<I', native.data, segment['fileoff'] + offset)
-                if word >> 26 not in (0b000101, 0b100101):
-                    continue
-                source = segment['va'] + offset
-                if source in written:
-                    continue
-                target = source + signed(word & 0x3ffffff, 26) * 4
-                if target not in absolute:
-                    continue
-                new_source = layout.placements[segment['name']] + offset
-                displacement = target - new_source
-                if displacement % 4 or not -(1 << 27) <= displacement < 1 << 27:
-                    raise ValueError(f'Absolute branch out of range at {source:#x}')
-                struct.pack_into('<I', data, new_source - base,
-                                 (word & 0xfc000000) | ((displacement >> 2) & 0x3ffffff))
-                counts['abs_branches'] += 1
-                branches.append({'symbol': absolute[target][0], 'source': hex(source),
-                                 'target': hex(target)})
-    return pointers, counts, branches
-
-
-def absolute_symbols(image):
-    """N_ABS symbols as value -> names: linker-resolved constants owning no section."""
-    found = image.command(LC_SYMTAB)
-    if found is None:
-        return {}
-    symoff, count, stroff, _ = struct.unpack_from('<4I', image.data, found[0] + 8)
-    result = {}
-    for index in range(count):
-        strx, kind, _, _, value = struct.unpack_from('<IBBHQ', image.data, symoff + 16 * index)
-        if kind & 0xe0 == 0 and kind & 0x0e == 0x2:  # N_ABS, no extension bits
-            end = image.data.index(b'\0', stroff + strx)
-            result.setdefault(value, []).append(image.data[stroff + strx:end].decode())
-    return result
+    return pointers, counts

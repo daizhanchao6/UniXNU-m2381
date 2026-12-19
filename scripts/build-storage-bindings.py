@@ -188,7 +188,7 @@ def main() -> int:
                                for name, value in sorted(bindings.items())))
     obj = OUT / 'original-bindings.o'
     result = subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0',
-                             '-Werror', '-Wno-incompatible-sysroot', '-c', str(assembly),
+                             '-Werror', '-Wno-overriding-option', '-Wno-incompatible-sysroot', '-c', str(assembly),
                              '-o', str(obj)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True)
     if result.returncode:

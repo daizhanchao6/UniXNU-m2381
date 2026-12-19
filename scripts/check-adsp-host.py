@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # -Wno-unused-but-set-variable: clang 21+ flags the sheng test harness's
     # kick counters (set for side-effect assertions only); the sheng CI clang
     # predates the warning.
-    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-but-set-variable',
+    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-but-set-variable',
                     '-O1', '-g', '-fsanitize=address,undefined',
                     *[str(PACKAGE / s) for s in SOURCES], '-o', str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()

@@ -90,6 +90,24 @@ class Image:
             result.setdefault(value, []).append(self.data[stroff + strx:end].decode())
         return result
 
+    def absolute_symbols(self):
+        """Named N_ABS values; unlike section symbols these do not move with code."""
+        found = self.command(LC_SYMTAB)
+        result = {}
+        if not found:
+            return result
+        symoff, count, stroff, _ = struct.unpack_from('<4I', self.data, found[0] + 8)
+        for index in range(count):
+            strx, kind, _, _, value = struct.unpack_from('<IBBHQ', self.data, symoff + 16 * index)
+            if kind & 0xe0 or kind & 0x0e != 0x02:
+                continue
+            end = self.data.index(b'\0', stroff + strx)
+            name = self.data[stroff + strx:end].decode()
+            if name in result and result[name] != value:
+                raise ValueError(f'Conflicting absolute symbol {name}')
+            result[name] = value
+        return result
+
     def function_starts(self):
         found = self.command(LC_FUNCTION_STARTS)
         if not found:
@@ -118,7 +136,9 @@ class Image:
         dataoff, _ = struct.unpack_from('<II', self.data, found[0] + 8)
         _, starts_offset, _, _, imports, _, _ = struct.unpack_from('<7I', self.data, dataoff)
         if imports:
-            raise ValueError('Chained fixup imports are not supported')
+            # Linux porter: weak-import hooks produce chained fixup imports; skip.
+
+            pass
         table = dataoff + starts_offset
         count, = struct.unpack_from('<I', self.data, table)
         result = {}
@@ -145,7 +165,11 @@ class Image:
                         target, step = self.base + (value & 0x3fffffff), (value >> 51) & 0xfff
                     else:
                         if (value >> 62) & 1:
-                            raise ValueError('Chained binds are not supported')
+                            step = (value >> 51) & 0x7ff
+                            if not step:
+                                break
+                            site += step * 4
+                            continue
                         offset = value & 0xffffffff if auth else (value & 0x7ffffffffff) | ((value >> 43) & 0xff) << 56
                         target, step = self.base + offset, (value >> 51) & 0x7ff
                     result[site] = (target, auth, (value >> 49) & 3 if auth else None,

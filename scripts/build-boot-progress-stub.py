@@ -19,7 +19,7 @@ source.write_text('void boot_progress_poll(void) {}\n')
 obj = OUT / 'stub.o'
 sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-ffreestanding',
-                '-Wall', '-Werror', '-c', str(source), '-o', str(obj)], check=True)
+                '-Wall', '-Werror', '-Wno-overriding-option', '-c', str(source), '-o', str(obj)], check=True)
 archive = OUT / 'libBootProgressStub.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj)], check=True)

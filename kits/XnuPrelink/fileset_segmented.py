@@ -7,7 +7,7 @@ import struct
 from fileset_emit import (Emit, ChainReader, decode, chain_word, PAGE, MASK64,
                           LC_SEGMENT_64, LC_SYMTAB, LC_DYLD_CHAINED_FIXUPS,
                           LC_FILESET_ENTRY, LC_UNIXTHREAD, MH_DYLIB_IN_CACHE)
-from fileset_layout import Layout, relocate_native, encode_uleb, align
+from fileset_layout import Layout, relocate_native, relocate_original_stubs, encode_uleb, align
 from kc_image import Image, scan, signed
 from fileset_emit import inline_data_ranges, inside
 
@@ -32,7 +32,8 @@ class SegmentedEmit(Emit):
         return self.layout.translate(native)
 
     def place_kernel(self):
-        self.layout = Layout(self.cache, self.native, self.closure)
+        self.layout = Layout(self.cache, self.native, self.closure, page_size=getattr(self, 'page_size', None))
+        self.report['page_size'] = self.layout.page_size
         self.report['segment_layout'] = self.layout.describe()
         self.fileoff = self.layout.placements['__TEXT'] - self.cache.base
         self.data.extend(bytes(self.layout.size - len(self.data)))
@@ -40,8 +41,9 @@ class SegmentedEmit(Emit):
             if not segment['size']:
                 continue
             at = self.layout.placements[segment['name']] - self.cache.base
-            self.data[at:at + segment['size']] = bytes(segment['size'])
-            source, size = segment['fileoff'], segment['filesize']
+            span = self.layout.span(segment['name'])   # __TEXT stops below the next retained segment
+            self.data[at:at + span] = bytes(span)
+            source, size = segment['fileoff'], min(segment['filesize'], span)
             self.data[at:at + size] = self.native.data[source:source + size]
         old_info = next(s for s in self.cache.segments if s['name'] == '__PRELINK_INFO')
         new_info = self.layout.roots['__PRELINK_INFO']
@@ -58,11 +60,11 @@ class SegmentedEmit(Emit):
         return at
 
     def rewrite_native_chains(self):
-        self.native_pointers, counts, self.native_original_branches = \
-            relocate_native(self.data, self.layout)
+        self.native_pointers, counts = relocate_native(self.data, self.layout)
+        self.original_branches = relocate_original_stubs(self.data, self.layout)
+        self.report['native_original_branches_rebound'] = len(self.original_branches)
         self.report['native_split_relocations'] = dict(counts)
         self.report['native_chain_sites'] = len(self.native_pointers)
-        self.report['native_original_branches'] = self.native_original_branches
 
     def rebuild_linkedit(self):
         # Read original chains before any native bytes were placed in vacated
@@ -230,6 +232,10 @@ class SegmentedEmit(Emit):
                 address = self.layout.placements[name]
                 struct.pack_into('<Q', blob, 24, address)
                 struct.pack_into('<Q', blob, 40, address-self.cache.base if segment['filesize'] else 0)
+                span = self.layout.span(name)
+                if span < segment['size']:   # __TEXT mapped below the next retained segment: its command says what is mapped
+                    struct.pack_into('<Q', blob, 32, span)
+                    struct.pack_into('<Q', blob, 48, min(segment['filesize'], span))
                 if name == '__LINKEDIT':
                     size = self.layout.table_end - (address-self.cache.base)
                     struct.pack_into('<Q', blob, 32, size)
@@ -363,7 +369,7 @@ class SegmentedEmit(Emit):
         for name, segment in self.layout.roots.items():
             if name in original_names:
                 continue
-            source = self.layout.segment(name)
+            source = self.layout.segment('__DATA' if name == '__NATIVE_DATA' else name)
             maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)
             rebuilt.append(struct.pack('<II16sQQQQIIII', LC_SEGMENT_64, 72, name.encode().ljust(16,b'\0'),
                                        segment['va'], segment['size'], segment['fileoff'], segment['filesize'],

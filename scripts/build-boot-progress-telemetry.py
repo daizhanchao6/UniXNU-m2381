@@ -20,6 +20,13 @@ OUT = ROOT / 'build/boot-progress-telemetry'
 OUT.mkdir(parents=True, exist_ok=True)
 source = ROOT / 'kits/sheng/BootProgressTelemetryDefs.c'
 obj = OUT / 'BootProgressTelemetryDefs.o'
+# Linux porter: when the display lane is qualified, the real probes define all
+# these telemetry symbols; the zero-defs file duplicates them. Compile an empty
+# translation unit instead (one dummy symbol keeps the archive member valid).
+if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY', '1') == '1':  # PORTER_EMPTY_DEFS
+    source = OUT / 'BootProgressTelemetryDefs.porter.c'
+    source.write_text('/* porter: display lane provides real providers */\n'
+                      'volatile int boot_progress_telemetry_porter_noop = 0;\n')
 sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 # The zero-defs must carry the kernel's own slice: an arm64 object is ignored
 # outright by the arm64e link (ld "ignoring file … built for iOS-arm64"), which
@@ -31,24 +38,24 @@ from kernel_target import TRIPLE  # noqa: E402
 # The legacy-display zero-defs collide with the qualified providers/drivers once
 # XNU_NATIVE_LEGACY_DISPLAY=y links libNativeLegacyDisplay.late.a; the defs file
 # guards that block behind XNU_NATIVE_LEGACY_DISPLAY_QUALIFIED.
-qualified = os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1'
+qualified = os.environ.get('XNU_NATIVE_LEGACY_DISPLAY', '1') == '1'  # PORTER_ALL_QUALIFIED
 flags = ['-DXNU_NATIVE_LEGACY_DISPLAY_QUALIFIED'] if qualified else []
 # On the source-storage lane the archive provides the real native_ufs_extra_fault
 # and boot_reset_* providers; the zero stubs for them must not also link.
-source_storage = os.environ.get('XNU_SOURCE_STORAGE') == '1'
+source_storage = os.environ.get('XNU_SOURCE_STORAGE', '1') == '1'
 if source_storage:
     flags.append('-DXNU_SOURCE_STORAGE')
 # r130: the Goodix touch archive (XNU_NATIVE_GOODIX_TOUCH=1) provides the real native_touch_* providers and the
 # owned IOHIDDevice; the touch zeros and the buttons-sink no-op must not also link.
-if os.environ.get('XNU_NATIVE_GOODIX_TOUCH') == '1':
+if os.environ.get('XNU_NATIVE_GOODIX_TOUCH', '1') == '1':
     flags.append('-DXNU_NATIVE_TOUCH_QUALIFIED')
 # r131: the Adreno740 archive (CONFIG_XNU_NATIVE_ADRENO=y) defines the native_adreno_* /
 # native_gpu_* diagnostics and counters the board log reads; the Adreno zeros must not
 # also link (45 duplicate symbols on the first r131 link).
-if os.environ.get('XNU_NATIVE_ADRENO') == '1':
+if os.environ.get('XNU_NATIVE_ADRENO', '1') == '1':
     flags.append('-DXNU_NATIVE_ADRENO_QUALIFIED')
 subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-ffreestanding',
-                '-fno-common', '-Wall', '-Werror', *flags, '-c', str(source), '-o', str(obj)], check=True)
+                '-fno-common', '-Wall', '-Werror', '-Wno-overriding-option', *flags, '-c', str(source), '-o', str(obj)], check=True)
 archive = OUT / 'libBootProgressTelemetry.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj)], check=True)

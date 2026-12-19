@@ -39,93 +39,6 @@ FILESET_DATA_POOLS = (
     ('982f8a42', 256, '74ef7306e7452d6859b6463ce496b8df30925f69e1b2969e1f3f34bbc9c6af04'),
 )
 
-# Single-word text patches applied to the kept original (donor) code after
-# rebase. The hybrid kernel runs donor code against our native __DATA_CONST,
-# and the compiler-derived ptrauth slot tags drifted between the donor's
-# toolchain and ours, so a donor reader authenticates a native table slot with
-# the wrong discriminator. Each entry pins the expected old word; a mismatch
-# aborts the emit. Wall-40 (2026-11-04): AppleARMCPU::start reads the
-# gTable+0x2c0 function pointer with movk x17, #0x3c68 while the native slot
-# at the same offset is signed with our tag 0x4529 -> FPAC (esr 0x72000000).
-def _bl_to_native(symbol):
-    """Text word patch factory: rewrite a donor bl station into a bl of the named
-    native function, computed at emit time (the displacement needs the collection
-    slide). Keeps the station's bl semantics so the donor caller's LR stays valid.
-    Needed for kext-internal stations: mapped()/rebind() only see kernel-entry
-    targets, so the station machinery cannot rebind branches whose callee lives
-    inside a kept kext entry (wall-42)."""
-    def make(emit, target):
-        found = [address for address, names in emit.native.symbols().items() if symbol in names]
-        if len(found) != 1:
-            raise ValueError(f'Text word patch: native symbol {symbol} not unique')
-        displacement = emit.layout.translate(found[0]) - target
-        if displacement % 4 or not -(1 << 27) <= displacement < (1 << 27):
-            raise ValueError(f'Text word patch: bl to {symbol} out of range ({displacement:#x})')
-        return 0x94000000 | ((displacement >> 2) & 0x3ffffff)
-    return make
-
-
-# All four 23F84-lane stations retired with the 24A446 switch (2026-11-05):
-# the wall-40 movk station and the three wall-42 AMFI stations are donor-
-# address pins of the 23F84 collection (0x84ca4f8/0x8f0d560… are outside or
-# semantically foreign in the 24A446 layout), and apply_text_word_patches
-# raises on an unexpected word, so leaving them in would fail every 24A446
-# emit. Upstream evidence: the 24A446 lane boots to SpringBoard with zero
-# we-only patches, so the 24A446 stations are re-derived only if the first
-# boot actually trips those walls. The callable _bl_to_native channel above
-# stays for that case.
-#
-# Wall-53 (2026-11-05, r52 first boot, screen crc 0xd3edecbb): donor
-# com.apple.kec.corecrypto kext corecrypto_kext_start (kext exec 0xac72428,
-# byte-verified in the emitted kernel) publishes its static KPI table by
-# tail-calling the 27-era kernel-entry receiver at 0xb42b4a0
-# ("if already claimed return -1; else store &kpis at 0x7ec5178, set byte
-# 0x7ec5170") through auth stub 0xac81a80 / GOT slot 0x84ac9e8. The donor
-# kernel entry is wholly replaced by our native kernel in the hybrid image
-# (native_base 0x7184000), the 27-era receiver has no 26.5-era native twin
-# (native text scanned: no bti+adrp+ldr#0x178+cbz claim shape, no
-# s3_4_c15_c10_6 reader), the call's result is ignored and x0 is dead after
-# Session-54 (2026-11-05): the wall-53 kpis-publish NOP here is REVERSED. The
-# receiver 0xb42b4a0 does have a source-level twin - int register_crypto_functions
-# (register_crypto.h:284, noctf _register_crypto_functions) - and the reviewed
-# record added this round lets rewrite_branches retarget the fire-and-forget bl
-# to the native receiver instead of voiding the publish. The retargeted word
-# lives in the FIPS-hashed corecrypto __TEXT_EXEC.__text, which is why the board
-# booted with fips_mode=4 (POST disabled) - the integrity HMAC can never pass
-# over a deliberately retargeted kext word.
-#
-# Wall-76 (2026-11-07, r75 first boot, screen crc 0xf063fb5b): the 23F84-lane
-# wall-42 recipe re-derived on the 24A446 collection. The donor AMFI
-# ConfigurationSettings cluster collapsed into one combined latch function at
-# 0xfffffe000924e7b0 (probes /arm-io/soc-misc, then waits 30s for ApplePMGRNub
-# before latching the boot policy register; SM8550 has neither, so the wait
-# always expires and trips the extracted assert helper 0x926ff1c -> panic
-# "AMFI: No PMGR?\n" @ConfigurationSettings.cpp:392). Reference-surface audit:
-# exactly three branch sites target the latch across the whole kext (no tail
-# calls, no chained fixups, no data pointers), all direct bl - so the callers
-# are the stations. Old words pin the donor bytes (fail-fast); station 1's word
-# 0x9400000D is bit-identical to its 23F84 sibling by encoding coincidence.
-TEXT_WORD_PATCHES = (
-    (0xfffffe000924e77c, 0x9400000D, _bl_to_native('_unixnu_amfi_devmode_config'),
-     'wall-76: AMFI ConfigurationSettings developer-mode config station (caller re-checks the config-done flag right after)'),
-    (0xfffffe000924ef1c, 0x97FFFE25, _bl_to_native('_unixnu_amfi_devmode_config'),
-     'wall-76: AMFI ConfigurationSettings developer-mode config station'),
-    (0xfffffe000924ef5c, 0x97FFFE15, _bl_to_native('_unixnu_amfi_devmode_config'),
-     'wall-76: AMFI ConfigurationSettings developer-mode config station'),
-    (0xfffffe000925d040, 0x94001f14, _bl_to_native('_unixnu_amfi_ent_copy_probe'),
-     'r106/A12 blade-1: AMFI entitlements copy probe - the OSEntitlements.cpp:863 panic (s95 RE: lambda 0x925d014 reads the credential blob holder at [x1+0xd0] and makes the single intra-kext bl to the copy helper 0x9264c90, whose constructor NULL becomes the hardcoded errno 14). SegmentedEmit skips unmapped (intra-kext) targets, so this station is a text-word pin: the probe (security/mac_base.c) calls the original first (collection VA + vm_kernel_slide, displacement preserved by the whole-collection rebase, bti c landing verified), mirrors its result, and on failure kprintfs holder+0x8/+0x10/+0x20 (type/tag/shape) and pulls one synchronous sheng-death-flush window round before the panic freezes the writer.'),
-    (0xfffffe00092639cc, 0x97FFFB31, _bl_to_native('_unixnu_amfi_ent_copy_probe_l'),
-     'r109/A18 blade-2: AMFI entitlements copy probe at K bl L - r108 runtime verdict: the blob record at [x1+0xd0] is fully legal DER (tlv=b0 82 33 28 + 30 4b 0c 18 SEQ/UTF8, cnt=ASCII entitlement keys, pointers readable across all 4 flush rounds), so the ret=14 kill sits deeper in the reader chain, inside the element walk. The L-stub 0x9262690 gate reads [x0+0x10] (0x9262694) and accepts SET 0x2000000000000011 / dict 0xa000000000000010; K is the only caller on the death path (F->G->H->K->L closed by the r106-r108 msg rows; the stub has 11 bl callers in total, this is the only one inside K). The probe calls the original first, mirrors the gate comparison so routine gate rejects of non-dict containers stay silent (normal control flow), and on a gate-passed failure kprintfs ret + entry x0/x1/x2, the container head pre/post bytes (M advances the walk cursor in place, so the post bytes show how far the walk got) and victim pid/comm. No flush hook here: the writer thread copies the message buffer every 2s round and the F-station probe flushes at death, so the station stays behavior-transparent on the hot path. v5: the inline asm now declares x1/x2 clobbered -- r109 verdict the printed cont/out were the callee leftover registers (M iterator state), not the entry values; the non-fall-through-entry reading of A18 was that artifact.'),
-    (0xfffffe0009264b80, 0x94003256, _bl_to_native('_unixnu_amfi_entconv_probe1'),
-     'r110/A19 blade-3: the CE->OSObject key-converter wrapper (donor 0x9264b64, runtime slot_0x20 of the static factory table at donor 0x8132e30) is exactly two calls: bl OSString::withCString(data,len) via auth stub 0x92714d8, then bl OSSymbol::withString(osstring) via auth stub 0x92714f8, returning the interned OSSymbol key. s99 chain: F(=amfi->OSEntitlements_asdict, panic "failed to create OSDictionary copy: 14" @OSEntitlements.cpp:863) -> G -> H -> K(CEType 1 dict) -> L stub -> M iterator -> L-body pair split -> callback 0x9263a90 whose only fatal path is this key conversion returning NULL (key-tag != UTF8 excluded by the r109 blob bytes; value conversion failure is tolerated). This station (word 0x94003256) wraps the F1 call: the probe passes x0/x1 through, and on a NULL return prints the key bytes and the KHEAP_DATA_PRIVATE heap health. All GOT bindings bit-verified correct in r109 (reviewed pairs), so a NULL here is a real return from our native OSString::withCString.'),
-    (0xfffffe0009264b88, 0x9400325c, _bl_to_native('_unixnu_amfi_entconv_probe2'),
-     'r110/A19 blade-4: second half of the key-converter wrapper (word 0x9400325c): wraps the OSSymbol::withString call. x0 at the station is F1''s returned OSString (a NULL there would panic inside withString''s [x+0xc] flags read, so the clean ret=14 proves F1 succeeded); the probe prints a pre-call row if x0 is NULL (discriminator) and a post-call row when the interned OSSymbol comes back NULL, with the OSString flags/string-pointer and the KHEAP_DATA_PRIVATE heap health -- the remaining NULL exits inside our native OSSymbol::withCString are kalloc_data(23) and MetaClass::alloc, both bottoming out in these zones. Cold-path kprintf only; F-station probe flushes at death.'),
-    (0xfffffe0009263af8, 0x97FFFF78, _bl_to_native('_unixnu_amfi_entval_probe1'),
-     'r111 blade-5: the value face of the dict walk - cb1 (0x9263a90) recurses into K (0x92638d8) for each pair value at this bl (word 0x97ffff78, to the CEType-dispatch constructor). The r110-rev2 window closed the key face (entconv rows absent = F1/F2 live) and the whole conversion chain statically (K dispatch/cb1/cb2/C1/M/shell cluster/GOT imports clean), leaving two suspects: an inner M stack-guard false trip (fixed by kernel-stack-shift-guard.patch + the reviewed site on GOT 0x8136458) or corrupted blob bytes past pair[01] (the v3 rows only ever verified the first 16 bytes). This station passes x0 (value record = pair element + 0x28) / x1 (handlers) through and prints the element record head only on a NULL return: CEType@+0 names the value class that died (bool=5/seq=2/string=4), tag/ptr/len@+0x18..0x28, plus unixnu_kernel_stack_shift itself and the victim. Silence here with a boot past the 72 s wall = the guard verdict confirmed.'),
-    (0xfffffe0009263b6c, 0x97FFFF5B, _bl_to_native('_unixnu_amfi_entval_probe2'),
-     'r111 blade-6: the sequence-recursion face - cb2 (0x9263b4c) recurses into K for each SEQUENCE element at this bl (word 0x97ffff5b). Same probe contract as blade-5 (x0/x1 pass-through, record head only on NULL); with the fsck.mount blob the sequence value lives in pair[06] (mach-lookup global-name), so a row here means the SEQUENCE recursion hit the wall while the leaf booleans/strings passed. Cold-path kprintf only; flushes via sheng-death-flush at death.'),
-)
-
 
 def inline_data_ranges(blob, pools=FILESET_MATH_POOLS):
     result = []
@@ -158,10 +71,13 @@ def dependency_closure(cache, roots):
         return None
     _, metadata = prelink_info(cache)
     entries = {e['CFBundleIdentifier']: e for e in metadata['_PrelinkInfoDictionary']}
-    closure, pending = set(), list(roots)
+    # A root written !bundle.id leaves that dependency out, for a kext that only names it in a metaclass comparison: its
+    # OSDynamicCast finds nothing, and rebase_collection takes it off the retained kexts' library lists.
+    excluded = {root[1:] for root in roots if root.startswith('!')}
+    closure, pending = set(), [root for root in roots if not root.startswith('!')]
     while pending:
         identifier = pending.pop()
-        if identifier in closure:
+        if identifier in closure or identifier in excluded:
             continue
         if identifier not in entries:
             raise ValueError(f'Missing prelink dependency: {identifier}')
@@ -225,6 +141,16 @@ def rebase_collection(cache, base, closure=None, early_security_init=None, roots
             # A dependency is loaded for its code. Its drivers would match this board's device tree
             # (cpu, pmgr, platform expert) and start against hardware they were not written for.
             dropped_personalities.append(entry['CFBundleIdentifier'])
+        if closure is not None and isinstance(entry.get('IOKitPersonalities'), dict):
+            personalities = entry['IOKitPersonalities']
+            for name in list(personalities):
+                item = personalities[name]
+                target = isinstance(item, dict) and (item.get('CFBundleIdentifierKernel') or item.get('CFBundleIdentifier'))
+                if isinstance(target, str) and target not in closure and target != 'com.apple.kernel' and not target.startswith('com.apple.kpi.'):
+                    del personalities[name]
+        for root in roots or ():
+            if root.startswith('!') and root[1:] in (entry.get('OSBundleLibraries') or {}):
+                del entry['OSBundleLibraries'][root[1:]]
         entry.pop('_NativePrelinkEarlySecurityInit', None)
         if entry['CFBundleIdentifier'] in (early_security_init or {}):
             # native-security-init.patch: OSKext calls this original registration routine after start.
@@ -326,9 +252,10 @@ class ChainReader:
 
 
 class Emit:
-    def __init__(self, cache, native, pairs, closure=None):
+    def __init__(self, cache, native, pairs, closure=None, page_size=None):
         self.data = bytearray(cache.data)
         self.cache, self.native, self.pairs = cache, native, pairs
+        self.page_size = page_size
         _, at = cache.entries['com.apple.kernel']
         self.old = Image(bytes(cache.data), at)
         self.old_ranges = ranges(self.old.segments)
@@ -593,24 +520,6 @@ class Emit:
                         continue
                     pages.pop(base, None)
 
-    def apply_text_word_patches(self, slide):
-        """Pin-patched single words in the kept original code (see TEXT_WORD_PATCHES)."""
-        for va, old, new, why in TEXT_WORD_PATCHES:
-            target = (va + slide) & MASK64
-            segment = next((s for s in self.cache.segments
-                            if s['va'] <= target < s['va'] + s['size'] and s['filesize']), None)
-            if segment is None:
-                raise ValueError(f'Text word patch {va:#x} outside cached segments')
-            at = segment['fileoff'] + (target - segment['va'])
-            word, = struct.unpack_from('<I', self.data, at)
-            if word != old:
-                raise ValueError(f'Text word patch {va:#x}: word {word:#010x} != expected {old:#010x}')
-            if callable(new):
-                new = new(self, target)
-            struct.pack_into('<I', self.data, at, new)
-            self.report['text_word_patches'] = self.report.get('text_word_patches', 0) + 1
-            self.report.setdefault('text_word_patch_log', []).append(why)
-
     def patch_adrp_pair(self, segment, adrp_offset, use_offset, rebound, size):
         word, = struct.unpack_from('<I', self.data, segment['fileoff'] + adrp_offset)
         pc = segment['va'] + adrp_offset
@@ -771,7 +680,10 @@ def reviewed_sites(inputs, native, collection_slide):
                 raise ValueError('Reviewed site requires recorded evidence')
             if entry['native_symbol'] not in names:
                 raise ValueError(f'Reviewed site names a missing native symbol: {entry["native_symbol"]}')
-            sites[(int(entry['site'], 16) + collection_slide) & MASK64] = names[entry['native_symbol']]
+            addend = entry.get('addend', 0)
+            if not isinstance(addend, int) or isinstance(addend, bool):
+                raise ValueError('Reviewed site addend must be an integer')
+            sites[(int(entry['site'], 16) + collection_slide) & MASK64] = (names[entry['native_symbol']] + addend) & MASK64
     return sites
 
 
@@ -784,10 +696,11 @@ def validate_map(raw, native_data, payload):
     return expected
 
 
-def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None):
+def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None, page_size=None):
     inputs = validate_map(raw, native_data, payload)
     from fileset_match import MATCHER_VERSION, matcher_signature
-    if payload.get('matcher_version') != MATCHER_VERSION or payload.get('matcher_signature') != matcher_signature():
+    from fileset_names import expected_signature
+    if payload.get('matcher_version') != MATCHER_VERSION or payload.get('matcher_signature') != expected_signature(payload):
         raise ValueError('Pairing predates the current matching checks; rerun fileset_match.py')
     cache, native = Image(raw), Image(native_data)
     if cache.kind != 12 or native.kind != 2:
@@ -803,7 +716,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
         cache, native.base, closure, early_security_init, set(roots))
     pairs = {(address + collection_slide) & MASK64: target for address, target in pairs.items()}
     from fileset_segmented import SegmentedEmit
-    emit = SegmentedEmit(cache, native, pairs, closure)
+    emit = SegmentedEmit(cache, native, pairs, closure, page_size=page_size)
     emit.site_pairs = reviewed_sites(inputs, native, collection_slide)
     emit.stub, emit.stubbed = None, defaultdict(Counter)
     emit.old_starts = set(emit.old.function_starts())
@@ -816,7 +729,6 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
     emit.rewrite_native_chains()
     emit.rebuild_linkedit()
     emit.rewrite_branches()
-    emit.apply_text_word_patches(collection_slide)
     emit.seal_components()
     emit.patch_entry_header()
     emit.patch_headers()
@@ -828,6 +740,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
         'closure': sorted(closure) if closure is not None else None,
         'collection_base': hex(cache.base), 'collection_slide': hex(collection_slide),
         'native_link_address': hex(native.base), 'statistics': dict(emit.report),
+        'native_original_branches': emit.original_branches,
         'missing': {owner: {hex(target): count for target, count in sorted(targets.items())}
                     for owner, targets in sorted(emit.missing.items())},
         'stubbed': {owner: {hex(target): count for target, count in sorted(targets.items())}
@@ -835,6 +748,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
         'stub_symbol': stub_symbol,
         'personalities_dropped': dropped_personalities,
         'early_security_init': {k: hex(v) for k, v in (early_security_init or {}).items()},
+        'page_size': emit.layout.page_size,
         'missing_address_space': 'output collection',
         'mapping_complete': not bool(emit.missing), 'runtime_qualified': False, 'loadable': False,
         'candidate_bytes': len(image), 'candidate_sha256': hashlib.sha256(image).hexdigest(),
@@ -885,6 +799,8 @@ def main():
                         help='native function that receives calls to unmapped original kernel functions')
     parser.add_argument('--early-security-init', action='append', default=[], metavar='BUNDLE=ORIGINAL_VA',
                         help='original registration routine OSKext runs after this component starts')
+    parser.add_argument('--page-size', type=lambda value: int(value, 0), choices=(0x1000, 0x4000), default=None,
+                        help='target kernel page size in bytes (4096 or 16384; auto-detected by default)')
     args = parser.parse_args()
     early = {}
     for item in args.early_security_init:
@@ -892,7 +808,7 @@ def main():
         early[identifier] = int(address, 0)
     payload = json.loads(Path(args.map).read_text())
     image, report = emit_images(Path(args.kernelcache).read_bytes(), Path(args.native).read_bytes(),
-                                payload, args.root, args.unmapped_stub, early)
+                                payload, args.root, args.unmapped_stub, early, page_size=args.page_size)
     report.update(kernelcache=str(Path(args.kernelcache).resolve()), native=str(Path(args.native).resolve()),
                   map=str(Path(args.map).resolve()))
     write_candidate(image, report, args.output, args.report or Path(args.output).with_suffix('.json'),

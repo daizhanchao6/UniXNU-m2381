@@ -295,7 +295,7 @@ asm = OUT / 'original-bindings.S'
 asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name, va in sorted(bindings.items())))
 # The Linux xcrun shim resolves the toolchain clang (libStorageBindings.a precedent);
 # no -isysroot: the assembly is freestanding absolute symbols.
-run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-Werror', '-Wno-incompatible-sysroot',
+run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-Werror', '-Wno-overriding-option', '-Wno-incompatible-sysroot',
      '-c', asm, '-o', OUT / 'original-bindings.o'])
 objcopy = shutil.which('llvm-objcopy')
 require(objcopy, 'llvm-objcopy not found (the kernel toolchain ships it)')
@@ -331,7 +331,7 @@ while i < len(args):
     elif not value.startswith('-W'):
         cmd.append(value)
     i += 1
-cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
         '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
         '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng')]
 run(cmd, cwd=r['directory'])

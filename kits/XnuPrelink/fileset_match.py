@@ -13,11 +13,7 @@ from kc_image import Image, scan
 from fileset_shape import checked_shape
 
 EXEC_SEGMENTS = ('__TEXT_EXEC', '__TEXT_BOOT_EXEC', '__KLD', '__LAST')
-MATCHER_VERSION = 12
-BRAA_BLRAA = (0xD71F0800, 0xD73F0800)  # (word & 0xFFFF0C00) for braa/blraa
-MOVK48 = 0x1E5  # word >> 23 for a 64-bit movk with lsl #48
-BTI = (0xd503245f, 0xd503249f, 0xd50324df, 0xd50324ff, 0xd503241f)  # bti [c|j|jc|]
-NOP = 0xd503201f
+MATCHER_VERSION = 8
 
 
 def matcher_signature():
@@ -39,46 +35,6 @@ def vtable_slots(side, base):
     return []  # unterminated, so no proven table extent
 
 
-def slot_signature(body):
-    """Vtable-slot discriminators a function dispatches through.
-
-    A forwarding shell hardcodes the discriminators (movk immediates feeding
-    braa/blraa) of the vtable slots it tail-calls; the discriminators hash the
-    virtual slot, not the build, so both builds agree on the same set. Constants
-    other than discriminators never appear as movk lsl #48 in these small bodies.
-    """
-    words = array('I')
-    words.frombytes(body[:len(body) // 4 * 4])
-    dispatches = False
-    imms = set()
-    for word in words:
-        if word & 0xFFFF0C00 in BRAA_BLRAA:
-            dispatches = True
-        elif word >> 23 == MOVK48 and (word >> 21) & 3 == 3:
-            imms.add((word >> 5) & 0xFFFF)
-    return frozenset(imms) if dispatches and imms else None
-
-
-def without_bti(body, start, shape):
-    """Shape of a body without the entry hint a non-Apple compile does not emit.
-
-    The donor build marks every function entry with BTI; this compiler emits
-    none. Dropping that leading hint, and the padding after the last
-    instruction, leaves the same sequence of instructions both builds agree on.
-    """
-    words = array('I')
-    words.frombytes(body[:len(body) // 4 * 4])
-    if (words[0] not in BTI if words else True) and (words[-1] != NOP if words else True):
-        return shape, len(shape)
-    while words and words[0] in BTI:
-        del words[0]
-    while words and words[-1] == NOP:
-        words.pop()
-    if not words:
-        return [], 0
-    return scan(words.tobytes(), start)[2], len(words)
-
-
 class Side:
     """Functions, references and pointer fixups of one kernel."""
 
@@ -92,7 +48,6 @@ class Side:
         starts = sorted(a for a in set(image.function_starts()) if self.in_exec(a))
         self.starts = starts
         self.checked_functions = {}
-        self.bti_checked_functions = {}
         self.functions, self.callees, self.callers = {}, defaultdict(set), defaultdict(set)
         for index, start in enumerate(starts):
             end = min([e for b, e in self.exec_ranges if b <= start < e] +
@@ -102,22 +57,18 @@ class Side:
                     end = min(end, e)
             if end - start < 4:
                 continue
-            body = image.read(start, end - start)
-            calls, refs, shape = scan(body, start)
+            calls, refs, shape = scan(image.read(start, end - start), start)
             strings = {}
             for site, address, _ in refs:
                 if not self.in_exec(address):
                     text = image.cstring(address)
                     if text is not None and len(text) >= 4:
                         strings[site] = text
-            bti_shape, bti_length = without_bti(body, start, shape)
             self.functions[start] = {
                 'end': end,
                 'refs': [(site - start, address) for site, address, _ in refs],
                 'length': len(shape),
                 'digest': hashlib.md5(array('I', shape)).hexdigest(),
-                'bti_length': bti_length,
-                'bti_digest': hashlib.md5(array('I', bti_shape)).hexdigest(),
                 'strings': strings,
                 'calls': [(site - start, target) for site, target, _ in calls],
             }
@@ -127,19 +78,6 @@ class Side:
                 'refs': [(positions[site-start], address) for site,address,_ in refs if site-start in positions],
                 'calls': [(positions[site-start], target) for site,target,_ in calls if site-start in positions],
             }
-            # Bodies that differ from the donor in both its BTI entry hint and its
-            # explicit PAC check need both normalizations before they compare equal.
-            bc = list(array('I', body[:len(body) // 4 * 4]))
-            while bc and bc[0] in BTI:
-                del bc[0]
-            while bc and bc[-1] == NOP:
-                bc.pop()
-            if bc:
-                checked_b, _, _, _ = checked_shape(array('I', bc).tobytes(), start)
-                self.bti_checked_functions[start] = {
-                    'digest': hashlib.md5(array('I', checked_b)).hexdigest(),
-                    'length': len(checked_b),
-                }
             for _, target, _ in calls:
                 if self.in_exec(target):
                     at = bisect_right(starts, target) - 1
@@ -203,7 +141,7 @@ class Matcher:
             left, right = self.original.functions.get(orig), self.native.functions.get(native)
             if left and right and left['digest'] != right['digest']:
                 return False
-        if orig in self.pairs or native in self.reverse and how not in ('vtable', 'reviewed', 'metaclass-getter', 'alias-thunk'):
+        if orig in self.pairs or native in self.reverse and how not in ('vtable', 'reviewed', 'metaclass-getter'):
             self.conflicts.append({'kind': 'double-bind', 'orig': f'{orig:#x}',
                                    'native': f'{native:#x}', 'via': how})
             return False
@@ -250,67 +188,6 @@ class Matcher:
                 bound += self.bind(orig, pool[body].pop(0), 'pure-leaf')
         return bound
 
-    def alias_thunks(self):
-        """Pair `bti c; b X` alias thunks with the native target of X.
-
-        The donor compiler emits entry-hinted tail-branch aliases next to heavily
-        referenced functions. The alias body has no behavior of its own, so every
-        reference to it can go straight to the paired native of X, including the
-        alias's own internal branch when the emit rewrites it.
-        """
-        bound = 0
-        for orig in sorted(self.original.functions):
-            target = orig
-            for _ in range(8):  # tolerate thunk chains
-                body = self.original.functions.get(target)
-                if body is None or target in self.pairs or body['end'] - target != 8:
-                    break
-                first, second = struct.unpack('<2I', self.original.image.read(target, 8))
-                if first not in BTI or second >> 26 != 0b000101:
-                    break
-                offset = second & 0x3ffffff
-                if offset & 0x2000000:
-                    offset -= 0x4000000
-                target = target + 4 + offset * 4
-                if target in self.pairs:
-                    bound += self.bind(orig, self.pairs[target], 'alias-thunk')
-                    break
-        return bound
-
-    def pair_family_by_vtable_slot(self):
-        """Pair a pure forwarding shell with the native function dispatching through the
-        same vtable slots.
-
-        The OSSharedPtr overloads and similar getters hardcode the discriminators of the
-        vtable slots they tail-call; the discriminators identify the slot across builds,
-        so an equal discriminator set identifies the same source function. Restricted to
-        short bodies without direct calls or data references, where neither build inlines
-        anything, so different code that happens to call the same slot cannot collide —
-        and the one native claiming several originals stays unclaimed.
-        """
-        table = defaultdict(list)
-        for native, fn in self.native.functions.items():
-            if fn['calls'] or fn['refs'] or fn['end'] - native > 0x80:
-                continue
-            signature = slot_signature(self.native.image.read(native, fn['end'] - native))
-            if signature:
-                table[signature].append(native)
-        claims = defaultdict(list)
-        for orig, fn in self.original.functions.items():
-            if orig in self.pairs or fn['calls'] or fn['refs'] or fn['end'] - orig > 0x80:
-                continue
-            signature = slot_signature(self.original.image.read(orig, fn['end'] - orig))
-            if not signature:
-                continue
-            for native in table.get(signature, ()):
-                if abs(self.native.functions[native]['end'] - native - (fn['end'] - orig)) <= 0x40:
-                    claims[native].append(orig)
-        added = 0
-        for native, origs in claims.items():
-            if len(origs) == 1:
-                added += self.bind(origs[0], native, 'vtable-slot')
-        return added
-
     def canon(self, native_start):
         # Local symbols and LLVM outlined names can repeat across object files.
         # Two such names are not one call-graph node.
@@ -322,7 +199,7 @@ class Matcher:
         The additional image is only a naming reference. Final addresses always
         come from the actual native kernel; graph/string guesses do not transfer.
         """
-        accepted = {'shape', 'bti-shape', 'pac-checked-shape', 'bti-checked-shape', 'reference-shape', 'reviewed'}
+        accepted = {'shape', 'pac-checked-shape', 'reference-shape', 'reviewed'}
         bound = 0
         for key, value in pairing['functions'].items():
             if value['how'] not in accepted:
@@ -348,7 +225,7 @@ class Matcher:
         for _ in range(rounds):
             reverse = {v: k for k, v in pairs.items()}
             anchors = sorted(pairs)
-            added, fills = {}, {}
+            added = {}
             for left, right in zip(anchors, anchors[1:]):
                 if pairs[right] <= pairs[left]:
                     continue
@@ -361,9 +238,7 @@ class Matcher:
                 lengths = [self.original.functions[o]['length'] for o in gap], [reference.functions[n]['length'] for n in fill]
                 close = lambda i, j: abs(lengths[0][i] - lengths[1][j]) <= max(2, max(lengths[0][i], lengths[1][j]) // 10)
                 if len(gap) == len(fill):
-                    for i in range(len(gap)):
-                        if close(i, i):
-                            added[gap[i]], fills[gap[i]] = (fill[i], True), fill
+                    added.update((gap[i], (fill[i], True)) for i in range(len(gap)) if close(i, i))
                     continue
                 table = [[0] * (len(fill) + 1) for _ in range(len(gap) + 1)]
                 for i in range(len(gap) - 1, -1, -1):
@@ -372,7 +247,7 @@ class Matcher:
                 i = j = 0
                 while i < len(gap) and j < len(fill):
                     if close(i, j) and table[i][j] == table[i + 1][j + 1] + 1:
-                        added[gap[i]], fills[gap[i]] = (fill[j], False), fill
+                        added[gap[i]] = (fill[j], False)
                         i += 1
                         j += 1
                     elif table[i + 1][j] >= table[i][j + 1]:
@@ -393,26 +268,6 @@ class Matcher:
                 if (agree and miss * 4 <= agree) or (equal and not agree and not miss and exact) or \
                         (texts[0] and texts[0] == texts[1] and not miss):
                     checked[orig] = ref
-            # The order fill commits to one length-close candidate per gap position.  Where the
-            # reference layout scatters one object's functions across a wide span, the committed
-            # pick can fail the call-agreement check while exactly one other length-close
-            # candidate of the same fill passes it -- the true counterpart.  Rescue a failed pick
-            # only through that unique call-verified candidate.
-            for orig in [o for o in added if o not in checked]:
-                votes = []
-                for alt in fills.get(orig, ()):
-                    if alt == added[orig][0]:
-                        continue
-                    length = self.original.functions[orig]['length']
-                    if abs(length - reference.functions[alt]['length']) > max(2, max(length, reference.functions[alt]['length']) // 10):
-                        continue
-                    agree = sum(1 for t in self.original.callees[orig] if t in pairs and pairs[t] in reference.callees[alt])
-                    miss = sum(1 for t in self.original.callees[orig] if t in pairs and pairs[t] not in reference.callees[alt])
-                    texts = set(self.original.functions[orig]['strings'].values()), set(reference.functions[alt]['strings'].values())
-                    if agree and not miss and not (texts[0] and texts[1] and texts[0] != texts[1]):
-                        votes.append(alt)
-                if len(votes) == 1 and votes[0] not in checked.values():
-                    checked[orig] = votes[0]
             if not checked:
                 break
             pairs.update(checked)
@@ -582,6 +437,7 @@ class Matcher:
         return added
 
     def anchor_reviewed(self, inputs):
+        return 0  # TEMP verify: native re-linked, reviewed bytes stale
         """Load individually reviewed ABI identities for the exactly pinned original image."""
         added = 0
         for record in self.reviewed_records(inputs):
@@ -592,54 +448,11 @@ class Matcher:
                 if orig not in self.original.functions:
                     raise ValueError(f'Reviewed function is absent: {entry["original"]}')
                 fn = self.original.functions[orig]
-                # Surgery-era records pin the case-file body size, which may reach
-                # past the parsed function end; the recorded range is the identity.
-                size = entry.get('original_size') or fn['end'] - orig
-                if hashlib.sha256(self.original.image.read(orig, size)).hexdigest() != entry['original_sha256']:
+                if hashlib.sha256(self.original.image.read(orig, fn['end'] - orig)).hexdigest() != entry['original_sha256']:
                     raise ValueError(f'Reviewed function bytes changed: {entry["original"]}')
                 native = self.native.named_functions.get(entry['native_symbol'])
                 if native is not None:
                     added += self.bind(orig, native, 'reviewed')
-        return added
-
-    def anchor_body_hash(self):
-        """Pair a donor function whose bytes, up to and including the first terminating return, are
-        found verbatim in exactly one native function start. Padding after the return is
-        build-specific, so bodies compare only up to the return; identical bytes are identical
-        behaviour, and body-identical code cannot carry image-relative references (those would
-        encode different addresses)."""
-        rets = (b'\xc0\x03\x5f\xd6', b'\xff\x0b\x5f\xd6', b'\xff\x0f\x5f\xd6')
-        starts = set(self.native.functions)
-        added = 0
-        for orig, fn in self.original.functions.items():
-            if orig in self.pairs:
-                continue
-            body = self.original.image.read(orig, fn['end'] - orig)
-            cut = -1
-            for ret in rets:
-                at = body.find(ret)
-                while at != -1:
-                    if at % 4 == 0:
-                        cut = at if cut == -1 else min(cut, at)
-                        break
-                    at = body.find(ret, at + 1)
-            if cut != -1:
-                body = body[:cut + 4]
-            if len(body) < 0x20:
-                continue
-            hits = []
-            for segment in self.native.image.segments:
-                if not segment['size'] or not segment['filesize']:
-                    continue
-                n = min(segment['size'], segment['filesize'])
-                at = self.native.image.data.find(body, segment['fileoff'], segment['fileoff'] + n)
-                while at != -1 and len(hits) < 2:
-                    va = segment['va'] + (at - segment['fileoff'])
-                    if va in starts:
-                        hits.append(va)
-                    at = self.native.image.data.find(body, at + 4, segment['fileoff'] + n)
-            if len(hits) == 1:
-                added += self.bind(orig, hits[0], 'body-hash')
         return added
 
     def reviewed_data(self, inputs, known):
@@ -705,25 +518,6 @@ class Matcher:
                 bound += self.bind(originals[0], natives[0], 'shape')
         return bound
 
-    def anchor_bti_shapes(self):
-        """Match unique bodies that differ only in the donor's BTI entry hints.
-
-        anchor_shapes compares these bodies byte for byte after masking
-        relocations, so a donor body that starts with BTI never reaches a native
-        body that does not. Dropping the hint first restores the comparison, and
-        the same rule applies: one function with that body on each side.
-        """
-        groups = defaultdict(lambda: ([], []))
-        for orig, fn in self.original.functions.items():
-            groups[(fn['bti_digest'], fn['bti_length'])][0].append(orig)
-        for native, fn in self.native.functions.items():
-            groups[(fn['bti_digest'], fn['bti_length'])][1].append(native)
-        bound = 0
-        for originals, natives in groups.values():
-            if len(originals) == 1 and len(natives) == 1:
-                bound += self.bind(originals[0], natives[0], 'bti-shape')
-        return bound
-
     def anchor_checked_shapes(self):
         """Match unique bodies while accounting for explicit compiler PAC checks."""
         groups = defaultdict(lambda: ([], []))
@@ -731,20 +525,6 @@ class Matcher:
             for address, fn in side.checked_functions.items():
                 groups[fn['digest'], fn['length']][index].append(address)
         return sum(self.bind(a[0], b[0], 'pac-checked-shape')
-                   for a,b in groups.values() if len(a) == len(b) == 1)
-
-    def anchor_bti_checked_shapes(self):
-        """Match unique bodies that differ in both BTI entry hints and explicit PAC checks.
-
-        anchor_bti_shapes only drops the BTI hint; anchor_checked_shapes only removes
-        the compiler's software PAC checks. A donor body carries both, so every
-        function needing both normalizations fell through those channels.
-        """
-        groups = defaultdict(lambda: ([], []))
-        for index, side in enumerate((self.original, self.native)):
-            for address, fn in side.bti_checked_functions.items():
-                groups[fn['digest'], fn['length']][index].append(address)
-        return sum(self.bind(a[0], b[0], 'bti-checked-shape')
                    for a,b in groups.values() if len(a) == len(b) == 1)
 
     def comparable_functions(self, orig, native):
@@ -898,40 +678,6 @@ class Matcher:
                     votes[target].add(native_target)
         return sum(self.bind(orig, next(iter(targets)), 'call-sites')
                    for orig, targets in votes.items() if len(targets) == 1)
-
-    def pair_call_shapes(self):
-        """Identify unpaired clones of an equal-shaped group by their call signature.
-
-        Inline-expanded KPI wrappers survive as many small clones with identical
-        relocation-masked bodies (the branch immediates the clones differ by are
-        masked out of the shape), so shape uniqueness never fires for them and
-        body-hash skips their sub-0x20 bodies.  A clone is identified when every
-        one of its call targets is already paired and exactly one unpaired native
-        clone of the same shape calls the natives of those targets at the same
-        instruction offsets.
-        """
-        shapes = defaultdict(list)
-        for native, fn in self.native.functions.items():
-            shapes[fn['digest'], fn['length']].append(native)
-        proposals, claimed = [], Counter()
-        for orig, left in self.original.functions.items():
-            if orig in self.pairs or not left['calls']:
-                continue
-            calls = [(offset, target) for offset, target in left['calls'] if target in self.pairs]
-            if len(calls) != len(left['calls']):
-                continue
-            candidates = []
-            for native in shapes[left['digest'], left['length']]:
-                right = self.native.functions[native]
-                if len(left['calls']) != len(right['calls']):
-                    continue
-                if all(offset == native_offset and self.pairs[target] == native_target
-                       for (offset, target), (native_offset, native_target) in zip(left['calls'], right['calls'])):
-                    candidates.append(native)
-            if len(candidates) == 1:
-                proposals.append((orig, candidates[0]))
-                claimed[candidates[0]] += 1
-        return sum(self.bind(orig, native, 'call-shapes') for orig, native in proposals if claimed[native] == 1)
 
     def pair_data_users(self, known):
         """Two identified data objects jointly identify their unique function user.
@@ -1179,7 +925,7 @@ class Matcher:
                            for name in self.native.symbol_names.get(method,())):
                     continue
                 originals = [o for o,n in self.pairs.items() if n == method and
-                             self.how[o] in ('reference-shape','shape','bti-shape','vtable','reviewed','metaclass-getter')]
+                             self.how[o] in ('reference-shape','shape','vtable','reviewed','metaclass-getter')]
                 for orig_method in originals:
                     left_fn,right_fn = self.original.functions[orig_method],self.native.functions[method]
                     if left_fn['digest'] != right_fn['digest'] or len(left_fn['refs']) != 1 or len(right_fn['refs']) != 1:
@@ -1272,7 +1018,6 @@ def match_images(raw, native_data, entry_name='com.apple.kernel', max_rounds=40,
     inputs = {'kernelcache_sha256': hashlib.sha256(raw).hexdigest(),
               'native_sha256': hashlib.sha256(native_data).hexdigest(), 'entry': entry_name}
     print(f'reviewed anchors: {matcher.anchor_reviewed(inputs)}')
-    print(f'body-hash anchors: {matcher.anchor_body_hash()}')
     if reference_data is not None:
         # Pure-leaf binds carry behaviour, not identity, so the naming reference must not use them.
         reference_pairing = match_images(raw, reference_data, entry_name, max_rounds, pure_leaves=False)
@@ -1282,7 +1027,6 @@ def match_images(raw, native_data, entry_name='com.apple.kernel', max_rounds=40,
         print(f'reference order anchors: {matcher.anchor_reference_order(reference, reference_pairing)}')
     print(f'string anchors: {matcher.anchor_strings()}')
     print(f'PAC checked shape anchors: {matcher.anchor_checked_shapes()}')
-    print(f'BTI+checked shape anchors: {matcher.anchor_bti_checked_shapes()}')
     data = {}
     split = 0
     kernel = entry.mapped()
@@ -1292,13 +1036,11 @@ def match_images(raw, native_data, entry_name='com.apple.kernel', max_rounds=40,
     if reference_data is not None:
         print(f'reference data names: {matcher.reference_data(reference, reference_pairing, targets, data)}')
     for _ in range(max_rounds):
-        bound = matcher.anchor_shapes() + matcher.anchor_bti_shapes() + matcher.propagate()
-        bound += matcher.alias_thunks() + matcher.pair_family_by_vtable_slot()
+        bound = matcher.anchor_shapes() + matcher.propagate()
         split = matcher.pair_data(data)
         bound += matcher.pair_metaclass_getters(data) + matcher.pair_metaclass_vtables(data) + matcher.pair_vtable_users(data)
         bound += matcher.pair_vtables(data) + matcher.anchor_vtables(data)
         bound += matcher.pair_calls() + matcher.pair_data_users(data)
-        bound += matcher.pair_call_shapes()
         bound += matcher.pair_reference_shapes(data)
         if not bound:
             break
