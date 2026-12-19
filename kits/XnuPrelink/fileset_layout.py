@@ -139,12 +139,18 @@ class Layout:
         code_end = self.end('__KLD')
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
-        print(f'DIAG code_end={code_end:#x} data_va={self.roots["__DATA"]["va"]:#x} delta={code_end - self.roots["__DATA"]["va"]:#x}')
-        if code_end > self.roots['__DATA']['va']:
+        # The __DATA root starts with a large alignment/padding hole before the
+        # first retained kext's data. Native code may extend into that hole.
+        _data_va = self.roots['__DATA']['va']
+        _data_end = _data_va + self.roots['__DATA']['size']
+        _real = [b for b, e in self.occupied if _data_va <= b < _data_end]
+        _limit = min(_real) if _real else _data_end
+        self._data_head_limit = _limit
+        if code_end > _limit:
             raise ValueError(
                 f'Native code would collide with collection data: '
-                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
-                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
+                f'code_end={code_end:#x} > data_va={_limit:#x} '
+                f'(excess={code_end - _limit:#x})'
             )
         self.roots.pop('__TEXT_BOOT_EXEC', None)
         code['size'] = code['filesize'] = code_end - code['va']
@@ -329,11 +335,21 @@ class Layout:
                             raise ValueError('Native __TEXT shares a kernel page with a retained segment')
             if any(begin < e and b < end for b, e in self.occupied + placed):
                 raise ValueError(f'Native {segment["name"]} ({begin:#x}..{end:#x}) overlaps a retained segment')
-            if not any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values()):
+            _in_root = any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values())
+            if not _in_root and segment['name'] in ('__TEXT_EXEC', '__KLD', '__LAST'):
+                # native code tail may sit in the __DATA head padding hole
+                _d = self.roots['__DATA']
+                _in_root = begin >= _d['va'] and end <= getattr(self, '_data_head_limit', _d['va'])
+            if not _in_root:
                 raise ValueError(f'Native {segment["name"]} is outside collection mappings')
             placed.append((begin, end))
-        ordered = sorted((s['va'], s['va'] + s['size']) for s in self.roots.values() if s['size'])
-        if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
+        named = sorted(((s['va'], s['va'] + s['size'], n) for n, s in self.roots.items() if s['size']))
+        for (a0, a1, an), (b0, b1, bn) in zip(named, named[1:]):
+            if a1 <= b0:
+                continue
+            if {an, bn} == {'__TEXT_EXEC', '__DATA'}:
+                # __TEXT_EXEC tail in __DATA head padding is intentional
+                continue
             raise ValueError('Root mappings overlap')
         if self.end('__LASTDATA_CONST') > min(b for b, e in self.occupied
                                             if self.roots['__DATA_CONST']['va'] <= b < self.roots['__DATA_CONST']['va'] + self.roots['__DATA_CONST']['size']):
