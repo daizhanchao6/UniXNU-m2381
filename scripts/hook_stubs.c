@@ -32,3 +32,5 @@ FVP(boot_progress_process_stage); FVP(boot_progress_putc); FVP(boot_progress_sta
 FVP(boot_progress_user_abort); FVP(boot_progress_user_breakpoint);
 DV(sheng_fw_adsp_blob,const void *); DV(sheng_fw_adsp_blob_size,unsigned long long);
 DV(sheng_fw_adsp_dtb_blob,const void *); DV(sheng_fw_adsp_dtb_blob_size,unsigned long long);
+/* bootstrap-link hook: verified block manifest (provider archive built later) */
+__attribute__((weak)) int native_verified_block_manifest_sha384(unsigned int dev, const char *uuid, unsigned char *digest){(void)dev;(void)uuid;(void)digest;return 0;}
