@@ -289,7 +289,14 @@ asm.write_text(text)
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
-llvm = Path('/usr/lib/llvm-20/bin')
+# Resolve LLVM tools on both macOS (Homebrew) and Linux.
+import shutil as _shutil
+_llvm_bin = _shutil.which('llvm-objcopy')
+if _llvm_bin:
+    llvm = Path(_llvm_bin).parent
+else:
+    _candidates = [Path('/usr/lib/llvm-20/bin'), Path('/opt/homebrew/opt/llvm/bin'), Path('/usr/local/opt/llvm/bin')]
+    llvm = next((c for c in _candidates if (c / 'llvm-objcopy').exists()), _candidates[0])
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
