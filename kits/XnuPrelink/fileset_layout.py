@@ -139,17 +139,12 @@ class Layout:
         code_end = self.end('__KLD')
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
-        # Relaxed: native code may extend into the __DATA header padding as long
-        # as it does not reach the first retained kext's data inside __DATA.
-        _data_va = self.roots['__DATA']['va']
-        _data_end = _data_va + self.roots['__DATA']['size']
-        _real_data = [b for b, e in self.occupied if _data_va <= b < _data_end]
-        _limit = min(_real_data) if _real_data else _data_end
-        if code_end > _limit:
+        print(f'DIAG code_end={code_end:#x} data_va={self.roots["__DATA"]["va"]:#x} delta={code_end - self.roots["__DATA"]["va"]:#x}')
+        if code_end > self.roots['__DATA']['va']:
             raise ValueError(
                 f'Native code would collide with collection data: '
-                f'code_end={code_end:#x} > data_va={_limit:#x} '
-                f'(excess={code_end - _limit:#x})'
+                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
+                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
             )
         self.roots.pop('__TEXT_BOOT_EXEC', None)
         code['size'] = code['filesize'] = code_end - code['va']
