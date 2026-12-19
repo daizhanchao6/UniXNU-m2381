@@ -290,8 +290,14 @@ sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 # Resolve LLVM tools on both macOS (Homebrew) and Linux.
-import shutil as _shutil
+import shutil as _shutil, subprocess as _sp
 _llvm_bin = _shutil.which('llvm-objcopy')
+if not _llvm_bin:
+    try:
+        _prefix = _sp.check_output(['brew','--prefix','llvm'], text=True, stderr=_sp.DEVNULL).strip()
+        _cand = Path(_prefix)/'bin'/'llvm-objcopy'
+        if _cand.exists(): _llvm_bin = str(_cand)
+    except Exception: pass
 if _llvm_bin:
     llvm = Path(_llvm_bin).parent
 else:
